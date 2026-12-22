@@ -58,8 +58,17 @@ jobs:
           p=../susfs4ksu/kernel_patches/50_add_susfs_in_gki-android13-5.15.patch
           test -f "$p"
           # Fail on conflicts: never silently skip rejected hunks.
-          patch --dry-run -p1 < "$p"
-          patch -p1 < "$p"
+          if ! patch -p1 --batch --reject-file=fs/stat.c.rej < "$p"; then
+            echo "=== SUSFS PATCH FAILED ==="
+
+            echo "=== fs/stat.c.rej ==="
+            cat fs/stat.c.rej || true
+
+            echo "=== fs/stat.c (240-340) ==="
+            sed -n '240,340p' fs/stat.c
+
+            exit 1
+          fi
           cp -v ../susfs4ksu/kernel_patches/fs/* fs/
           cp -v ../susfs4ksu/kernel_patches/include/linux/* include/linux/
           # BakaSU includes SUSFS integration; do NOT blindly apply
