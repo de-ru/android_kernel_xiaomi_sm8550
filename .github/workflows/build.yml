@@ -57,18 +57,65 @@ jobs:
           git -C ../susfs4ksu rev-parse HEAD | tee "$GITHUB_WORKSPACE/susfs-commit.txt"
           p=../susfs4ksu/kernel_patches/50_add_susfs_in_gki-android13-5.15.patch
           test -f "$p"
-          # Fail on conflicts: never silently skip rejected hunks.
-          if ! patch -p1 --batch --reject-file=fs/stat.c.rej < "$p"; then
-            echo "=== SUSFS PATCH FAILED ==="
-
-            echo "=== fs/stat.c.rej ==="
-            cat fs/stat.c.rej || true
-
-            echo "=== fs/stat.c (240-340) ==="
-            sed -n '240,340p' fs/stat.c
-
-            exit 1
+          if ! patch -p1 --batch < "$p"; then
+            mapfile -t rejects < <(find . -name '*.rej' -print)
+            if [[ ${#rejects[@]} -ne 1 || "${rejects[0]}" != './fs/stat.c.rej' ]]; then
+              printf 'Unexpected rejects: %s\n' "${rejects[*]}"
+              exit 1
+            fi
+            grep -q 'ksu_handle_stat' fs/stat.c.rej
+            python3 - <<'PYFIX'
+            from pathlib import Path
+            p=Path('fs/stat.c')
+            s=p.read_text()
+            old='''retry:
+            	error = user_path_at(dfd, filename, lookup_flags, &path);
+            	if (error)
+            		goto out;
+            	error = vfs_getattr(&path, stat, request_mask, flags);
+            	if (error)
+            		goto out_path;
+            	stat->mnt_id = real_mount(path.mnt)->mnt_id;
+            	stat->result_mask |= STATX_MNT_ID;'''
+            new='''retry:
+            #ifdef CONFIG_KSU_SUSFS
+            	fname = getname_flags(filename, lookup_flags, NULL);
+            	if (IS_ERR(fname)) {
+            		error = PTR_ERR(fname);
+            		goto out;
+            	}
+            	if (!likely(susfs_is_current_proc_no_su()) &&
+            	    static_branch_likely(&ksu_su_compat_enabled) &&
+            	    unlikely(__ksu_is_allow_uid_for_current(current_uid().val)))
+            		ksu_handle_stat(&dfd, &fname, &flags);
+            	error = filename_lookup(dfd, fname, lookup_flags, &path, NULL);
+            	putname(fname);
+            #else
+            	error = user_path_at(dfd, filename, lookup_flags, &path);
+            #endif
+            	if (error)
+            		goto out;
+            	error = vfs_getattr(&path, stat, request_mask, flags);
+            	if (error)
+            		goto out_path;
+            #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
+            	if (stat->result_mask & (STATX_SUS_KSTAT_FUSE | STATX_SUS_KSTAT)) {
+            		stat->result_mask &= ~(STATX_SUS_KSTAT_FUSE | STATX_SUS_KSTAT);
+            		goto bypass_orig_flow;
+            	}
+            #endif
+            	stat->mnt_id = real_mount(path.mnt)->mnt_id;
+            #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
+            bypass_orig_flow:
+            #endif
+            	stat->result_mask |= STATX_MNT_ID;'''
+            if s.count(old)!=1:
+                raise SystemExit('Unexpected fs/stat.c baseline; stop for manual review')
+            p.write_text(s.replace(old,new))
+            PYFIX
+            rm fs/stat.c.rej
           fi
+          if find . -name '*.rej' | grep -q .; then exit 1; fi
           cp -v ../susfs4ksu/kernel_patches/fs/* fs/
           cp -v ../susfs4ksu/kernel_patches/include/linux/* include/linux/
           # BakaSU includes SUSFS integration; do NOT blindly apply
