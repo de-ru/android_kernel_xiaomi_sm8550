@@ -1,10 +1,10 @@
-name: Vermeer BakaSU SUSFS kernel (experimental)
+name: Vermeer BakaSU SUSFS kernel (diagnostic)
 
 on:
   workflow_dispatch:
     inputs:
       kernel_ref:
-        description: 'LineageOS kernel git ref (prefer exact commit from matching build manifest)'
+        description: 'LineageOS kernel ref (use exact matching commit when known)'
         required: true
         default: 'lineage-24.0'
         type: string
@@ -22,11 +22,13 @@ jobs:
       SUSFS_BRANCH: gki-android13-5.15
     steps:
       - name: Install build dependencies
+        shell: bash
         run: |
+          set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y git curl make bc bison flex libssl-dev libelf-dev \
             clang lld llvm gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi \
-            python3 rsync cpio lz4 zstd zip unzip
+            python3 rsync cpio lz4 zstd zip unzip patch
 
       - name: Fetch LineageOS kernel
         shell: bash
@@ -48,7 +50,7 @@ jobs:
           test -e drivers/kernelsu/Kconfig
           git -C KernelSU rev-parse HEAD | tee "$GITHUB_WORKSPACE/bakasu-commit.txt"
 
-      - name: Apply SUSFS kernel patch
+      - name: Apply SUSFS patch and report conflicts
         shell: bash
         working-directory: kernel
         run: |
@@ -57,78 +59,32 @@ jobs:
           git -C ../susfs4ksu rev-parse HEAD | tee "$GITHUB_WORKSPACE/susfs-commit.txt"
           p=../susfs4ksu/kernel_patches/50_add_susfs_in_gki-android13-5.15.patch
           test -f "$p"
-          # Record pre-existing .rej files; they are not caused by this patch.
+          mkdir -p "$GITHUB_WORKSPACE/diagnostics"
           find . -name '*.rej' -print | sort > /tmp/rejects-before.txt
           if ! patch -p1 --batch < "$p"; then
-            mapfile -t rejects < <(comm -13 /tmp/rejects-before.txt <(find . -name '*.rej' -print | sort))
-            if [[ ${#rejects[@]} -ne 1 || "${rejects[0]}" != './fs/stat.c.rej' ]]; then
-              printf 'Unexpected rejects: %s\n' "${rejects[*]}"
-              exit 1
+            echo '=== SUSFS PATCH FAILED ==='
+            echo '=== NEW REJECT FILES ==='
+            comm -13 /tmp/rejects-before.txt <(find . -name '*.rej' -print | sort) | tee "$GITHUB_WORKSPACE/diagnostics/new-rejects.txt"
+            echo '=== FS/STAT.C REJECT ==='
+            if [[ -f fs/stat.c.rej ]]; then
+              cat fs/stat.c.rej | tee "$GITHUB_WORKSPACE/diagnostics/stat.c.rej.txt"
             fi
-            grep -q 'ksu_handle_stat' fs/stat.c.rej
-            python3 - <<'PYFIX'
-          from pathlib import Path
-          p=Path('fs/stat.c')
-          s=p.read_text()
-          old='''retry:
-          	error = user_path_at(dfd, filename, lookup_flags, &path);
-          	if (error)
-          		goto out;
-          	error = vfs_getattr(&path, stat, request_mask, flags);
-          	if (error)
-          		goto out_path;
-          	stat->mnt_id = real_mount(path.mnt)->mnt_id;
-          	stat->result_mask |= STATX_MNT_ID;'''
-          new='''retry:
-          #ifdef CONFIG_KSU_SUSFS
-          	fname = getname_flags(filename, lookup_flags, NULL);
-          	if (IS_ERR(fname)) {
-          		error = PTR_ERR(fname);
-          		goto out;
-          	}
-          	if (!likely(susfs_is_current_proc_no_su()) &&
-          	    static_branch_likely(&ksu_su_compat_enabled) &&
-          	    unlikely(__ksu_is_allow_uid_for_current(current_uid().val)))
-          		ksu_handle_stat(&dfd, &fname, &flags);
-          	error = filename_lookup(dfd, fname, lookup_flags, &path, NULL);
-          	putname(fname);
-          #else
-          	error = user_path_at(dfd, filename, lookup_flags, &path);
-          #endif
-          	if (error)
-          		goto out;
-          	error = vfs_getattr(&path, stat, request_mask, flags);
-          	if (error)
-          		goto out_path;
-          #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
-          	if (stat->result_mask & (STATX_SUS_KSTAT_FUSE | STATX_SUS_KSTAT)) {
-          		stat->result_mask &= ~(STATX_SUS_KSTAT_FUSE | STATX_SUS_KSTAT);
-          		goto bypass_orig_flow;
-          	}
-          #endif
-          	stat->mnt_id = real_mount(path.mnt)->mnt_id;
-          #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
-          bypass_orig_flow:
-          #endif
-          	stat->result_mask |= STATX_MNT_ID;'''
-          if s.count(old)!=1:
-              raise SystemExit('Unexpected fs/stat.c baseline; stop for manual review')
-          p.write_text(s.replace(old,new))
-          PYFIX
-            rm fs/stat.c.rej
+            echo '=== ACTUAL VFS_STATX SOURCE ==='
+            sed -n '/static int vfs_statx(/,/^int vfs_fstatat(/p' fs/stat.c | tee "$GITHUB_WORKSPACE/diagnostics/vfs_statx.txt"
+            echo 'Patch rejected. Stopping rather than building an incomplete kernel.'
+            exit 1
           fi
-          if comm -13 /tmp/rejects-before.txt <(find . -name '*.rej' -print | sort) | grep -q .; then exit 1; fi
           cp -v ../susfs4ksu/kernel_patches/fs/* fs/
           cp -v ../susfs4ksu/kernel_patches/include/linux/* include/linux/
-          # BakaSU includes SUSFS integration; do NOT blindly apply
-          # the upstream KernelSU-specific patch a second time.
+          # BakaSU already includes SUSFS integration; do not blindly apply
+          # the upstream KernelSU-specific patch as well.
 
-      - name: Configure and compile kernel (GKI smoke test)
+      - name: Configure and compile kernel (GKI smoke test only)
         shell: bash
         working-directory: kernel
         run: |
           set -euo pipefail
-          # This is NOT the complete LineageOS vermeer vendor build.
+          # NOT a complete vermeer vendor-kernel build or flashable boot.img.
           make O=out ARCH=arm64 LLVM=1 gki_defconfig
           scripts/config --file out/.config -e KSU -e KSU_SUSFS
           make O=out ARCH=arm64 LLVM=1 olddefconfig
@@ -139,7 +95,20 @@ jobs:
           cp out/arch/arm64/boot/Image "$GITHUB_WORKSPACE/Image"
           cp out/.config "$GITHUB_WORKSPACE/kernel.config"
 
-      - name: Upload experimental kernel and build metadata
+      - name: Upload diagnostics even if patch fails
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vermeer-susfs-diagnostics
+          if-no-files-found: warn
+          path: |
+            diagnostics/
+            kernel-commit.txt
+            bakasu-commit.txt
+            susfs-commit.txt
+          retention-days: 7
+
+      - name: Upload experimental kernel if successful
         if: success()
         uses: actions/upload-artifact@v4
         with:
@@ -147,7 +116,4 @@ jobs:
           path: |
             Image
             kernel.config
-            kernel-commit.txt
-            bakasu-commit.txt
-            susfs-commit.txt
           retention-days: 7
