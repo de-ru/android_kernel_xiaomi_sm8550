@@ -57,8 +57,10 @@ jobs:
           git -C ../susfs4ksu rev-parse HEAD | tee "$GITHUB_WORKSPACE/susfs-commit.txt"
           p=../susfs4ksu/kernel_patches/50_add_susfs_in_gki-android13-5.15.patch
           test -f "$p"
+          # Record pre-existing .rej files; they are not caused by this patch.
+          find . -name '*.rej' -print | sort > /tmp/rejects-before.txt
           if ! patch -p1 --batch < "$p"; then
-            mapfile -t rejects < <(find . -name '*.rej' -print)
+            mapfile -t rejects < <(comm -13 /tmp/rejects-before.txt <(find . -name '*.rej' -print | sort))
             if [[ ${#rejects[@]} -ne 1 || "${rejects[0]}" != './fs/stat.c.rej' ]]; then
               printf 'Unexpected rejects: %s\n' "${rejects[*]}"
               exit 1
@@ -115,7 +117,7 @@ jobs:
           PYFIX
             rm fs/stat.c.rej
           fi
-          if find . -name '*.rej' | grep -q .; then exit 1; fi
+          if comm -13 /tmp/rejects-before.txt <(find . -name '*.rej' -print | sort) | grep -q .; then exit 1; fi
           cp -v ../susfs4ksu/kernel_patches/fs/* fs/
           cp -v ../susfs4ksu/kernel_patches/include/linux/* include/linux/
           # BakaSU includes SUSFS integration; do NOT blindly apply
