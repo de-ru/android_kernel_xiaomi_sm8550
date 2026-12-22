@@ -71,8 +71,66 @@ jobs:
             fi
             echo '=== ACTUAL VFS_STATX SOURCE ==='
             sed -n '/static int vfs_statx(/,/^int vfs_fstatat(/p' fs/stat.c | tee "$GITHUB_WORKSPACE/diagnostics/vfs_statx.txt"
-            echo 'Patch rejected. Stopping rather than building an incomplete kernel.'
-            exit 1
+            mapfile -t new_rejects < <(comm -13 /tmp/rejects-before.txt <(find . -name '*.rej' -print | sort))
+            if [[ ${#new_rejects[@]} -ne 1 || "${new_rejects[0]}" != './fs/stat.c.rej' ]]; then
+              echo 'Unexpected rejects; manual review required'
+              exit 1
+            fi
+            grep -q 'ksu_handle_stat' fs/stat.c.rej
+            python3 - <<'PYFIX'
+          from pathlib import Path
+          import re
+          p = Path('fs/stat.c')
+          s = p.read_text()
+          a = s.index('static int vfs_statx(')
+          b = s.index('int vfs_fstatat(', a)
+          section = s[a:b]
+          pattern = (r'retry:\s*error\s*=\s*user_path_at\(dfd,\s*filename,\s*lookup_flags,\s*&path\);'
+                     r'\s*if\s*\(error\)\s*goto out;'
+                     r'\s*error\s*=\s*vfs_getattr\(&path,\s*stat,\s*request_mask,\s*flags\);'
+                     r'\s*if\s*\(error\)\s*goto out_path;'
+                     r'\s*stat->mnt_id\s*=\s*real_mount\(path.mnt\)->mnt_id;'
+                     r'\s*stat->result_mask\s*\|=\s*STATX_MNT_ID;')
+          replacement = """retry:
+          #ifdef CONFIG_KSU_SUSFS
+              fname = getname_flags(filename, lookup_flags, NULL);
+              if (IS_ERR(fname)) {
+                  error = PTR_ERR(fname);
+                  goto out;
+              }
+              if (!susfs_is_current_proc_no_su() &&
+                  static_branch_likely(&ksu_su_compat_enabled) &&
+                  unlikely(__ksu_is_allow_uid_for_current(current_uid().val)))
+                  ksu_handle_stat(&dfd, &fname, &flags);
+              error = filename_lookup(dfd, fname, lookup_flags, &path, NULL);
+              putname(fname);
+          #else
+              error = user_path_at(dfd, filename, lookup_flags, &path);
+          #endif
+              if (error)
+                  goto out;
+              error = vfs_getattr(&path, stat, request_mask, flags);
+              if (error)
+                  goto out_path;
+          #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
+              if (stat->result_mask & (STATX_SUS_KSTAT_FUSE | STATX_SUS_KSTAT)) {
+                  stat->result_mask &= ~(STATX_SUS_KSTAT_FUSE | STATX_SUS_KSTAT);
+                  goto bypass_orig_flow;
+              }
+          #endif
+              stat->mnt_id = real_mount(path.mnt)->mnt_id;
+          #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
+          bypass_orig_flow:
+          #endif
+              stat->result_mask |= STATX_MNT_ID;"""
+          section2, count = re.subn(pattern, lambda m: replacement, section)
+          if count != 1:
+              raise SystemExit('Expected vfs_statx code was not found exactly once; manual review needed')
+          p.write_text(s[:a] + section2 + s[b:])
+          PYFIX
+            rm fs/stat.c.rej
+            echo 'Known fs/stat.c hunk applied with source-specific adaptation.'
+
           fi
           cp -v ../susfs4ksu/kernel_patches/fs/* fs/
           cp -v ../susfs4ksu/kernel_patches/include/linux/* include/linux/
