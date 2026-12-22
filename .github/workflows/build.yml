@@ -1,4 +1,4 @@
-name: Vermeer BakaSU SUSFS kernel (resource diagnostics)
+name: Vermeer BakaSU SUSFS kernel (ThinLTO diagnostics)
 
 on:
   workflow_dispatch:
@@ -145,9 +145,24 @@ jobs:
           # NOT a complete vermeer vendor-kernel build or flashable boot.img.
           make O=out ARCH=arm64 LLVM=1 gki_defconfig
           scripts/config --file out/.config -e KSU -e KSU_SUSFS
+          # Select ThinLTO instead of Full LTO; retain LTO support for GKI/CFI.
+          scripts/config --file out/.config \
+            -d LTO_CLANG_FULL \
+            -e LTO_CLANG_THIN \
+            -d LTO_NONE
           make O=out ARCH=arm64 LLVM=1 olddefconfig
+          echo '=== Resolved root and LTO configuration ==='
+          grep -E '^CONFIG_(KSU|KSU_SUSFS|LTO_CLANG|LTO_NONE|CFI)' out/.config || true
           grep -qx 'CONFIG_KSU=y' out/.config
           grep -qx 'CONFIG_KSU_SUSFS=y' out/.config
+          grep -qx 'CONFIG_LTO_CLANG_THIN=y' out/.config || {
+            echo 'ERROR: ThinLTO was not accepted by Kconfig; stopping.'
+            exit 1
+          }
+          if grep -qx 'CONFIG_LTO_CLANG_FULL=y' out/.config; then
+            echo 'ERROR: Full LTO is still enabled.'
+            exit 1
+          fi
           mkdir -p "$GITHUB_WORKSPACE/diagnostics"
           LOG="$GITHUB_WORKSPACE/diagnostics/build.log"
           RESOURCE="$GITHUB_WORKSPACE/diagnostics/resources.log"
