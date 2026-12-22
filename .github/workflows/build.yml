@@ -1,4 +1,4 @@
-name: Vermeer BakaSU SUSFS kernel (diagnostic)
+name: Vermeer BakaSU SUSFS kernel (resource diagnostics)
 
 on:
   workflow_dispatch:
@@ -148,13 +148,56 @@ jobs:
           make O=out ARCH=arm64 LLVM=1 olddefconfig
           grep -qx 'CONFIG_KSU=y' out/.config
           grep -qx 'CONFIG_KSU_SUSFS=y' out/.config
-          make -j2 O=out ARCH=arm64 LLVM=1 Image
+          mkdir -p "$GITHUB_WORKSPACE/diagnostics"
+          LOG="$GITHUB_WORKSPACE/diagnostics/build.log"
+          RESOURCE="$GITHUB_WORKSPACE/diagnostics/resources.log"
+          echo "Runner: $(uname -a)" | tee "$RESOURCE"
+          echo "CPUs: $(nproc)" | tee -a "$RESOURCE"
+          free -h | tee -a "$RESOURCE"
+          df -h "$GITHUB_WORKSPACE" | tee -a "$RESOURCE"
+          echo '=== LTO config ===' | tee -a "$RESOURCE"
+          grep -E '^CONFIG_(LTO|LTO_CLANG|THINLTO|CFI)' out/.config | tee -a "$RESOURCE" || true
+          # Keep stock LTO configuration for this diagnostic run.
+          # Sampling is logged to the job output AND a file every 30 seconds.
+          monitor() {
+            while true; do
+              {
+                echo "=== RESOURCE SAMPLE $(date -u +%FT%TZ) ==="
+                free -m
+                df -h "$GITHUB_WORKSPACE"
+                cat /proc/pressure/memory 2>/dev/null || true
+                ps -eo pid,ppid,rss,%mem,%cpu,comm --sort=-rss | head -n 12
+              } | tee -a "$RESOURCE"
+              sleep 30
+            done
+          }
+          monitor &
+          MONITOR_PID=$!
+          cleanup() {
+            status=$?
+            trap - EXIT INT TERM
+            kill "$MONITOR_PID" 2>/dev/null || true
+            echo "Build step exit status: $status" | tee -a "$RESOURCE"
+            exit "$status"
+          }
+          trap cleanup EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          set +e
+          # pipefail is still enabled: a failed make cannot be hidden by tee.
+          make -j1 O=out ARCH=arm64 LLVM=1 Image 2>&1 | tee "$LOG"
+          rc=${PIPESTATUS[0]}
+          set -e
+          if (( rc != 0 )); then
+            echo "make exited with status $rc" | tee -a "$RESOURCE"
+            exit "$rc"
+          fi
           test -s out/arch/arm64/boot/Image
           cp out/arch/arm64/boot/Image "$GITHUB_WORKSPACE/Image"
           cp out/.config "$GITHUB_WORKSPACE/kernel.config"
 
-      - name: Upload diagnostics even if patch fails
-        if: always()
+      - name: Upload diagnostics even if build fails or is canceled
+        if: ${{ always() }}
         uses: actions/upload-artifact@v4
         with:
           name: vermeer-susfs-diagnostics
@@ -164,6 +207,7 @@ jobs:
             kernel-commit.txt
             bakasu-commit.txt
             susfs-commit.txt
+            kernel.config
           retention-days: 7
 
       - name: Upload experimental kernel if successful
