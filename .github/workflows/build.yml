@@ -1,1 +1,95 @@
+name: Vermeer BakaSU SUSFS kernel (experimental)
 
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_ref:
+        description: 'LineageOS kernel git ref (prefer exact commit from matching build manifest)'
+        required: true
+        default: 'lineage-24.0'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      KERNEL_URL: https://github.com/LineageOS/android_kernel_xiaomi_sm8550.git
+      SUSFS_URL: https://gitlab.com/simonpunk/susfs4ksu.git
+      SUSFS_BRANCH: gki-android13-5.15
+    steps:
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git curl make bc bison flex libssl-dev libelf-dev \
+            clang lld llvm gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi \
+            python3 rsync cpio lz4 zstd zip unzip
+
+      - name: Fetch LineageOS kernel
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --filter=blob:none "$KERNEL_URL" kernel
+          cd kernel
+          git checkout "${{ inputs.kernel_ref }}"
+          git rev-parse HEAD | tee "$GITHUB_WORKSPACE/kernel-commit.txt"
+          grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL) =' Makefile
+
+      - name: Integrate BakaSU
+        shell: bash
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          curl -fL https://raw.githubusercontent.com/Baka-SU/BakaSU/main/kernel/setup.sh -o /tmp/bakasu-setup.sh
+          bash /tmp/bakasu-setup.sh
+          test -e drivers/kernelsu/Kconfig
+          git -C KernelSU rev-parse HEAD | tee "$GITHUB_WORKSPACE/bakasu-commit.txt"
+
+      - name: Apply SUSFS kernel patch
+        shell: bash
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          git clone --depth=1 -b "$SUSFS_BRANCH" "$SUSFS_URL" ../susfs4ksu
+          git -C ../susfs4ksu rev-parse HEAD | tee "$GITHUB_WORKSPACE/susfs-commit.txt"
+          p=../susfs4ksu/kernel_patches/50_add_susfs_in_gki-android13-5.15.patch
+          test -f "$p"
+          # Fail on conflicts: never silently skip rejected hunks.
+          patch --dry-run -p1 < "$p"
+          patch -p1 < "$p"
+          cp -v ../susfs4ksu/kernel_patches/fs/* fs/
+          cp -v ../susfs4ksu/kernel_patches/include/linux/* include/linux/
+          # BakaSU includes SUSFS integration; do NOT blindly apply
+          # the upstream KernelSU-specific patch a second time.
+
+      - name: Configure and compile kernel (GKI smoke test)
+        shell: bash
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          # This is NOT the complete LineageOS vermeer vendor build.
+          make O=out ARCH=arm64 LLVM=1 gki_defconfig
+          scripts/config --file out/.config -e KSU -e KSU_SUSFS
+          make O=out ARCH=arm64 LLVM=1 olddefconfig
+          grep -qx 'CONFIG_KSU=y' out/.config
+          grep -qx 'CONFIG_KSU_SUSFS=y' out/.config
+          make -j2 O=out ARCH=arm64 LLVM=1 Image
+          test -s out/arch/arm64/boot/Image
+          cp out/arch/arm64/boot/Image "$GITHUB_WORKSPACE/Image"
+          cp out/.config "$GITHUB_WORKSPACE/kernel.config"
+
+      - name: Upload experimental kernel and build metadata
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vermeer-bakasu-susfs-experimental-Image
+          path: |
+            Image
+            kernel.config
+            kernel-commit.txt
+            bakasu-commit.txt
+            susfs-commit.txt
+          retention-days: 7
